@@ -8,7 +8,25 @@ param(
 # ======================================================================
 #  CONFIG / STATE
 # ======================================================================
-$Script:RootPath = (Resolve-Path -LiteralPath $Path).Path
+try {
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "The target path is empty."
+    }
+
+    $resolvedRoot = Resolve-Path -LiteralPath $Path -ErrorAction Stop
+    if ($resolvedRoot.Provider.Name -ne 'FileSystem') {
+        throw "The target path must be a filesystem folder."
+    }
+
+    $Script:RootPath = $resolvedRoot.ProviderPath
+    if (-not [System.IO.Directory]::Exists($Script:RootPath)) {
+        throw "The target path is not an existing folder."
+    }
+}
+catch {
+    Write-Error "Unable to scan target folder '$Path': $($_.Exception.Message)"
+    exit 1
+}
 $Script:DupeFolderName = "encounted_duplicates"
 $Script:HashAlgo = "MD5"          # MD5 (fast, default) or SHA256 (slower/stronger)
 $Script:KeepStrategy = "First"        # First | Oldest | Newest | ShortestPath
@@ -26,6 +44,7 @@ $Script:ScriptSelf = $PSCommandPath
 $Script:LastResults = $null
 $Script:MaxThreads = 0            # 0 = Auto (min(8, ProcessorCount)); 1 disables parallelism
 $Script:ExcludeSet = $null        # built by Update-ExcludeSet
+$Script:CopySuffixCandidateFiles = 0 # informational only; exact detection always uses size + full hash
 
 $Script:Categories = @{
     'Images'    = @('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.tif', '.webp', '.heic', '.heif', '.svg', '.ico', '.raw', '.cr2', '.nef', '.arw', '.dng')
@@ -77,7 +96,15 @@ function Update-ExcludeSet {
 function Test-IsExcludedDirName {
     param([string]$Name)
     if (-not $Script:ExcludeSet) { Update-ExcludeSet }
-    return $Script:ExcludeSet.Contains($Name)
+    if ($Script:ExcludeSet.Contains($Name)) { return $true }
+
+    # Do not re-scan copies of our own staging folder.  If a user copies
+    # "encounted_duplicates", Windows creates names such as
+    # "encounted_duplicates - Copy (2)"; processing those files again causes
+    # repeat moves into the original staging folder on the next scan.
+    $normalizedName = Get-NormalizedWindowsCopyName -Name $Name
+    $normalizedDupeFolder = Get-NormalizedWindowsCopyName -Name $Script:DupeFolderName
+    return $normalizedName -eq $normalizedDupeFolder
 }
 
 function Test-IsExcludedFile {
@@ -216,11 +243,60 @@ function Get-FullFileHash {
 # ======================================================================
 #  SCANNING ENGINE
 # ======================================================================
+function Get-NormalizedWindowsCopyName {
+    <#
+      Produces a candidate key for names Windows commonly creates while copying.
+      It deliberately removes only trailing parenthesized numbers, so names such as
+      "Chapter 1.txt" remain distinct from "Chapter 2.txt".  The result is never
+      used to declare a duplicate: it only identifies cheap, likely-copy candidates.
+    #>
+    param([string]$Name)
+
+    $extension = [System.IO.Path]::GetExtension($Name)
+    $baseName = [System.IO.Path]::GetFileNameWithoutExtension($Name)
+
+    # Handle any combination of Windows suffixes, e.g. "file (1) (999999)",
+    # "file - Copy (2)", and "file - Copy (2) - Copy".
+    do {
+        $before = $baseName
+        $baseName = $baseName -replace '\s+\(\d+\)$', ''
+        $baseName = $baseName -replace '\s+-\s+Copy$', ''
+    } while ($baseName -ne $before)
+    return "$baseName$extension"
+}
+
+function Get-WindowsCopyCandidateFileCount {
+    <#
+      Groups files already obtained from the current DirectoryInfo; it never invokes
+      an ls/Get-ChildItem subprocess.  The count is telemetry only because a name
+      heuristic must not exclude exact duplicates with unrelated names.
+    #>
+    param([System.Collections.Generic.List[System.IO.FileInfo]]$Files)
+
+    $groups = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[System.IO.FileInfo]]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in $Files) {
+        $key = Get-NormalizedWindowsCopyName -Name $file.Name
+        $group = $null
+        if (-not $groups.TryGetValue($key, [ref]$group)) {
+            $group = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+            $groups[$key] = $group
+        }
+        $group.Add($file)
+    }
+
+    $count = 0
+    foreach ($group in $groups.Values) {
+        if ($group.Count -gt 1) { $count += $group.Count }
+    }
+    return $count
+}
+
 function Get-CandidateFiles {
     Write-Host "  Scanning folders under: $Script:RootPath" -ForegroundColor Cyan
     Update-ExcludeSet
     $found = New-Object System.Collections.Generic.List[System.IO.FileInfo]
     $counter = 0
+    $Script:CopySuffixCandidateFiles = 0
 
     $stack = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
     $stack.Push([System.IO.DirectoryInfo]::new($Script:RootPath))
@@ -236,6 +312,7 @@ function Get-CandidateFiles {
         }
 
         try { $files = $dir.GetFiles() } catch { $files = @() }
+        $eligibleInDirectory = New-Object System.Collections.Generic.List[System.IO.FileInfo]
         foreach ($file in $files) {
             $counter++
             if ($counter % 150 -eq 0) {
@@ -245,10 +322,12 @@ function Get-CandidateFiles {
                 if ($file.Length -ge $Script:MinFileSizeBytes) {
                     if (Test-CategoryMatch $file.Extension) {
                         $found.Add($file)
+                        $eligibleInDirectory.Add($file)
                     }
                 }
             }
         }
+        $Script:CopySuffixCandidateFiles += Get-WindowsCopyCandidateFileCount -Files $eligibleInDirectory
     }
 
     Write-Progress -Activity "DupeLocatr | Enumerating files" -Completed
@@ -377,6 +456,10 @@ function Find-Duplicates {
     # ---- Stage 1: group by size (instant) ----
     Write-Host "  Stage 1/3: grouping by file size..." -ForegroundColor Cyan
     $sizeCandidates = Group-FilesBySize -Files $allFiles
+
+    if ($Script:CopySuffixCandidateFiles -gt 0) {
+        Write-Host "  $($Script:CopySuffixCandidateFiles) file(s) share a Windows copy-style name in the same folder; content will still be verified by hash." -ForegroundColor Gray
+    }
 
     if ($sizeCandidates.Count -eq 0) {
         Write-Host "  Every file has a unique size - nothing to compare further." -ForegroundColor Yellow

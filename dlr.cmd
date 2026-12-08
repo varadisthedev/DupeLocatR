@@ -18,5 +18,12 @@ if defined HELP (
     exit /b
 )
 if "%~1"=="" (set "TARGET=%CD%") else set "TARGET=%~f1"
+:normalize_slash
+if not "%TARGET%"=="\\" if "%TARGET:~-2%"=="\\" (
+    set "TARGET=%TARGET:~0,-1%"
+    goto :normalize_slash
+)
+if "%TARGET:~-1%"=="\" set "TARGET=%TARGET%\"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" -Path "%TARGET%"
-endlocal
+set "RC=%ERRORLEVEL%"
+endlocal & exit /b %RC%

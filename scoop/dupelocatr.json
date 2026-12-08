@@ -1,10 +1,10 @@
 {
-    "version": "1.0.0",
+    "version": "1.0.1",
     "description": "Fast, menu-driven duplicate file finder for Windows",
     "homepage": "https://github.com/varadisthedev/DupeLocatR",
     "license": "MIT",
-    "url": "https://github.com/varadisthedev/DupeLocatR/releases/download/v1.0.0/DupeLocatR-1.0.0.zip",
-    "hash": "E0AE08A434B73FD2B90C5601E62DEC175AA9D1AD0C9B7F17F1BDFD62537B02F9",
+    "url": "https://github.com/varadisthedev/DupeLocatR/releases/download/v1.0.1/DupeLocatR-1.0.1.zip",
+    "hash": "9D35EA1027C177ECA222312CBA32B1A51900BD94AD15B8E281FCC2DE96F30457",
     "bin": "dlr.cmd",
     "checkver": "github",
     "autoupdate": {

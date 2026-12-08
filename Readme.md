@@ -85,6 +85,8 @@ This means a folder full of large videos is scanned **fast** — most never get 
 
 Excluded folders (`.git`, `node_modules`, `.vs`, etc.) are skipped **during** the folder walk itself, so they're never enumerated in the first place — not scanned then thrown away. Stages 2 and 3 run across multiple threads in parallel for large scans (configurable in Settings, default auto-detected from CPU core count).
 
+While walking each directory, DupeLocatR also indexes Windows copy-style names such as `photo (1).png`, `photo (999999999999).png`, and `photo - Copy (1).png`. This is an in-memory candidate hint—there is no separate `ls` call—and it never decides that files are duplicates. A file is reported only after matching size and a full content hash, so identical files with unrelated names are still found.
+
 ---
 
 ## Features

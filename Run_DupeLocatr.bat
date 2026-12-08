@@ -6,8 +6,15 @@ REM you want scanned, or in a parent folder above it).
 
 setlocal
 set "SCRIPT_DIR=%~dp0"
+set "TARGET=%CD%"
+:normalize_slash
+if not "%TARGET%"=="\\" if "%TARGET:~-2%"=="\\" (
+    set "TARGET=%TARGET:~0,-1%"
+    goto :normalize_slash
+)
+if "%TARGET:~-1%"=="\" set "TARGET=%TARGET%\"
 
-powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%DupeLocatr.ps1" -Path "%CD%"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%DupeLocatr.ps1" -Path "%TARGET%"
 
 echo.
 pause
