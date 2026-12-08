@@ -1,3 +1,6 @@
 ﻿*.zip
 dupeLocatr_log.txt
+dupeLocatr_report_*.csv
+.dupelocatr.json
+.dupelocatr.cache
 encounted_duplicates/

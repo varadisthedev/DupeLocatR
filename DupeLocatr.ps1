@@ -40,11 +40,31 @@ $Script:ExcludeFolders = @(
     '$RECYCLE.BIN', 'System Volume Information', '.vs', '.vscode', '__pycache__'
 )
 $Script:LogPath = Join-Path $Script:RootPath "dupeLocatr_log.txt"
+$Script:StatePath = Join-Path $Script:RootPath ".dupelocatr.json"
+$Script:CachePath = Join-Path $Script:RootPath ".dupelocatr.cache"
 $Script:ScriptSelf = $PSCommandPath
 $Script:LastResults = $null
 $Script:MaxThreads = 0            # 0 = Auto (min(8, ProcessorCount)); 1 disables parallelism
 $Script:ExcludeSet = $null        # built by Update-ExcludeSet
 $Script:CopySuffixCandidateFiles = 0 # informational only; exact detection always uses size + full hash
+$Script:LastScanDuration = [timespan]::Zero
+$Script:LastProgressLength = 0
+$Script:ProbeFileCap = 2000
+$Script:ProbeTimeCapMs = 120
+$Script:LargeFolderPromptThreshold = 1000
+$Script:FolderState = [System.Collections.Generic.Dictionary[string, psobject]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$Script:FileCache = [System.Collections.Generic.Dictionary[string, psobject]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$Script:CacheDirty = $false
+$Script:NotRecommendedFolderSet = [System.Collections.Generic.HashSet[string]]::new(
+    [string[]]@(
+        'Windows', 'Program Files', 'Program Files (x86)', 'ProgramData', 'AppData',
+        '$WinREAgent', 'Recovery', 'MSOCache', 'PerfLogs',
+        'SteamLibrary', 'XboxGames', 'Epic Games', 'Riot Games', 'Games',
+        'venv', '.venv', 'env', 'dist', 'build', 'target', 'bin', 'obj',
+        'packages', 'vendor', '.cache', 'Cache', 'Temp', 'tmp'
+    ),
+    [System.StringComparer]::OrdinalIgnoreCase
+)
 
 $Script:Categories = @{
     'Images'    = @('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.tif', '.webp', '.heic', '.heif', '.svg', '.ico', '.raw', '.cr2', '.nef', '.arw', '.dng')
@@ -68,22 +88,67 @@ function Format-Size {
     else { return "$Bytes bytes" }
 }
 
+function Format-Duration {
+    param([timespan]$Elapsed)
+    if ($Elapsed.TotalSeconds -lt 1) { return "{0:N0} ms" -f $Elapsed.TotalMilliseconds }
+    elseif ($Elapsed.TotalMinutes -lt 1) { return "{0:N2}s" -f $Elapsed.TotalSeconds }
+    else { return "{0}m {1:N0}s" -f [int][Math]::Floor($Elapsed.TotalMinutes), $Elapsed.Seconds }
+}
+
+function Get-DisplayPath {
+    param([string]$FullPath)
+    $root = $Script:RootPath.TrimEnd('\') + '\'
+    if ($FullPath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return '.\' + $FullPath.Substring($root.Length)
+    }
+    return $FullPath
+}
+
+function Write-InlineProgress {
+    param(
+        [string]$Text,
+        [int]$Current = -1,
+        [int]$Total = 0
+    )
+    if ([Console]::IsOutputRedirected) { return }
+    if ($Total -gt 0 -and $Current -ge 0) {
+        $pct = [Math]::Min(100, [Math]::Round(($Current / $Total) * 100))
+        $filled = [Math]::Floor($pct / 5)
+        $bar = ('#' * $filled) + ('-' * (20 - $filled))
+        $line = "  [$bar] $pct% ($Current/$Total) $Text"
+    }
+    else {
+        $line = "  $Text"
+    }
+    try {
+        $maxWidth = [Math]::Max(20, [Console]::WindowWidth - 1)
+        if ($line.Length -gt $maxWidth) { $line = $line.Substring(0, $maxWidth - 3) + '...' }
+    } catch {}
+    $pad = [Math]::Max(0, $Script:LastProgressLength - $line.Length)
+    [Console]::Write("`r$line" + (' ' * $pad))
+    $Script:LastProgressLength = $line.Length
+}
+
+function Complete-InlineProgress {
+    if ([Console]::IsOutputRedirected -or $Script:LastProgressLength -le 0) {
+        $Script:LastProgressLength = 0
+        return
+    }
+    [Console]::Write("`r" + (' ' * $Script:LastProgressLength) + "`r")
+    $Script:LastProgressLength = 0
+}
+
 function Write-Banner {
     Clear-Host
     $art = @'
-       __                 __                 __      
+       __                 __                 __
   ____/ /_  ______  ___  / /___  _________ _/ /______
  / __  / / / / __ \/ _ \/ / __ \/ ___/ __ `/ __/ ___/
-/ /_/ / /_/ / /_/ /  __/ / /_/ / /__/ /_/ / /_/ /    
-\__,_/\__,_/ .___/\___/_/\____/\___/\__,_/\__/_/     
-          /_/                                                                                                                                                                            
+/ /_/ / /_/ / /_/ /  __/ / /_/ / /__/ /_/ / /_/ /
+\__,_/\__,_/ .___/\___/_/\____/\___/\__,_/\__/_/
+          /_/
 '@
-    $lines = $art -split "`r`n|`n"
-    # $colors = @('Magenta', 'Cyan', 'Blue', 'Green', 'Yellow', 'Red')
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        Write-Host $lines[$i] -ForegroundColor Gray #$colors[$i % $colors.Count]
-    }
-    # Write-Host ""
+    Write-Host $art -ForegroundColor Gray
 }
 
 function Update-ExcludeSet {
@@ -111,8 +176,222 @@ function Test-IsExcludedFile {
     param([string]$FullPath)
     if ($Script:ScriptSelf -and $FullPath -eq $Script:ScriptSelf) { return $true }
     if ($FullPath -eq $Script:LogPath) { return $true }
+    if ($FullPath -eq $Script:StatePath -or $FullPath -eq $Script:CachePath) { return $true }
+    $fileName = [System.IO.Path]::GetFileName($FullPath)
+    if ($fileName -eq '.dupelocatr.json' -or $fileName -eq '.dupelocatr.cache') { return $true }
     if ($FullPath -like "*dupeLocatr_*") { return $true }
     return $false
+}
+
+function Get-RelativeRootPath {
+    param([string]$FullPath)
+    $root = $Script:RootPath.TrimEnd('\') + '\'
+    if ($FullPath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $FullPath.Substring($root.Length)
+    }
+    return $FullPath
+}
+
+function Get-TopFolderKey {
+    param([string]$RelPath)
+    $idx = $RelPath.IndexOf('\')
+    if ($idx -lt 0) { return '.' }
+    return $RelPath.Substring(0, $idx)
+}
+
+function Write-HiddenUtf8Lines {
+    param([string]$Path, [string[]]$Lines)
+    try {
+        if ([System.IO.File]::Exists($Path)) {
+            $attrs = [System.IO.File]::GetAttributes($Path)
+            if (($attrs -band [System.IO.FileAttributes]::Hidden) -ne 0) {
+                [System.IO.File]::SetAttributes($Path, ($attrs -band (-bnot [System.IO.FileAttributes]::Hidden)))
+            }
+        }
+        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        [System.IO.File]::WriteAllLines($Path, $Lines, $utf8NoBom)
+        $attrs = [System.IO.File]::GetAttributes($Path)
+        [System.IO.File]::SetAttributes($Path, ($attrs -bor [System.IO.FileAttributes]::Hidden))
+    }
+    catch {
+        # Best-effort persistence: read-only locations must not fail a scan.
+    }
+}
+
+function Load-DlrState {
+    $Script:FolderState = [System.Collections.Generic.Dictionary[string, psobject]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    if (-not [System.IO.File]::Exists($Script:StatePath)) { return $false }
+    try {
+        $raw = [System.IO.File]::ReadAllText($Script:StatePath, [System.Text.Encoding]::UTF8)
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $false }
+        $parsed = $raw | ConvertFrom-Json
+        if ($parsed -and $parsed.folders) {
+            foreach ($prop in $parsed.folders.PSObject.Properties) {
+                $Script:FolderState[$prop.Name] = [PSCustomObject]@{
+                    status         = [string]$prop.Value.status
+                    fileCount      = [int]$prop.Value.fileCount
+                    capHit         = [bool]$prop.Value.capHit
+                    lastScannedUtc = [string]$prop.Value.lastScannedUtc
+                }
+            }
+        }
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
+function Save-DlrState {
+    $foldersObj = [ordered]@{}
+    foreach ($key in ($Script:FolderState.Keys | Sort-Object)) {
+        $v = $Script:FolderState[$key]
+        $foldersObj[$key] = [ordered]@{
+            status         = $v.status
+            fileCount      = $v.fileCount
+            capHit         = $v.capHit
+            lastScannedUtc = $v.lastScannedUtc
+        }
+    }
+    $payload = [ordered]@{
+        version    = 1
+        root       = $Script:RootPath
+        updatedUtc = (Get-Date).ToUniversalTime().ToString('o')
+        folders    = $foldersObj
+    } | ConvertTo-Json -Depth 5
+    Write-HiddenUtf8Lines -Path $Script:StatePath -Lines @($payload)
+}
+
+function Load-DlrCache {
+    $Script:FileCache = [System.Collections.Generic.Dictionary[string, psobject]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $Script:CacheDirty = $false
+    if (-not [System.IO.File]::Exists($Script:StatePath) -or -not [System.IO.File]::Exists($Script:CachePath)) {
+        return
+    }
+    try {
+        foreach ($line in [System.IO.File]::ReadLines($Script:CachePath, [System.Text.Encoding]::UTF8)) {
+            if ([string]::IsNullOrEmpty($line)) { continue }
+            $parts = $line -split "`t", 6
+            if ($parts.Count -lt 6) { continue }
+            [long]$len = 0
+            [long]$ticks = 0
+            if (-not [long]::TryParse($parts[1], [ref]$len)) { continue }
+            if (-not [long]::TryParse($parts[2], [ref]$ticks)) { continue }
+            $Script:FileCache[$parts[0]] = [PSCustomObject]@{
+                RelPath        = $parts[0]
+                Length         = $len
+                LastWriteTicks = $ticks
+                SampleKey      = $parts[3]
+                HashAlgo       = $parts[4]
+                FullHash       = $parts[5]
+            }
+        }
+    }
+    catch {
+        # Corrupted or unreadable cache falls back cleanly to fresh hashing.
+    }
+}
+
+function Save-DlrCache {
+    if (-not $Script:CacheDirty) { return }
+    try {
+        if ([System.IO.File]::Exists($Script:CachePath)) {
+            $attrs = [System.IO.File]::GetAttributes($Script:CachePath)
+            if (($attrs -band [System.IO.FileAttributes]::Hidden) -ne 0) {
+                [System.IO.File]::SetAttributes($Script:CachePath, ($attrs -band (-bnot [System.IO.FileAttributes]::Hidden)))
+            }
+        }
+        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        $writer = [System.IO.StreamWriter]::new($Script:CachePath, $false, $utf8NoBom, 65536)
+        try {
+            foreach ($entry in $Script:FileCache.Values) {
+                if ($entry.RelPath -match '[\t\r\n]') { continue }
+                $writer.WriteLine("$($entry.RelPath)`t$($entry.Length)`t$($entry.LastWriteTicks)`t$($entry.SampleKey)`t$($entry.HashAlgo)`t$($entry.FullHash)")
+            }
+        }
+        finally {
+            $writer.Dispose()
+        }
+        $attrs = [System.IO.File]::GetAttributes($Script:CachePath)
+        [System.IO.File]::SetAttributes($Script:CachePath, ($attrs -bor [System.IO.FileAttributes]::Hidden))
+        $Script:CacheDirty = $false
+    }
+    catch {
+        # Best-effort persistence on read-only paths.
+    }
+}
+
+function Reset-DlrStateAndCache {
+    foreach ($p in @($Script:StatePath, $Script:CachePath)) {
+        try {
+            if ([System.IO.File]::Exists($p)) {
+                $attrs = [System.IO.File]::GetAttributes($p)
+                if (($attrs -band [System.IO.FileAttributes]::Hidden) -ne 0) {
+                    [System.IO.File]::SetAttributes($p, ($attrs -band (-bnot [System.IO.FileAttributes]::Hidden)))
+                }
+                [System.IO.File]::Delete($p)
+            }
+        }
+        catch {}
+    }
+    $Script:FolderState.Clear()
+    $Script:FileCache.Clear()
+    $Script:CacheDirty = $false
+}
+
+function Get-CachedFileEntry {
+    param([System.IO.FileInfo]$File)
+    $rel = Get-RelativeRootPath -FullPath $File.FullName
+    $entry = $null
+    if ($Script:FileCache.TryGetValue($rel, [ref]$entry)) {
+        if ($entry.Length -eq $File.Length -and $entry.LastWriteTicks -eq $File.LastWriteTimeUtc.Ticks) {
+            return $entry
+        }
+    }
+    return $null
+}
+
+function Set-CachedSampleKey {
+    param([System.IO.FileInfo]$File, [string]$SampleKey)
+    $rel = Get-RelativeRootPath -FullPath $File.FullName
+    $ticks = $File.LastWriteTimeUtc.Ticks
+    $entry = $null
+    if ($Script:FileCache.TryGetValue($rel, [ref]$entry) -and $entry.Length -eq $File.Length -and $entry.LastWriteTicks -eq $ticks) {
+        $entry.SampleKey = $SampleKey
+    }
+    else {
+        $Script:FileCache[$rel] = [PSCustomObject]@{
+            RelPath        = $rel
+            Length         = $File.Length
+            LastWriteTicks = $ticks
+            SampleKey      = $SampleKey
+            HashAlgo       = ''
+            FullHash       = ''
+        }
+    }
+    $Script:CacheDirty = $true
+}
+
+function Set-CachedFullHash {
+    param([System.IO.FileInfo]$File, [string]$Algorithm, [string]$FullHash)
+    $rel = Get-RelativeRootPath -FullPath $File.FullName
+    $ticks = $File.LastWriteTimeUtc.Ticks
+    $entry = $null
+    if ($Script:FileCache.TryGetValue($rel, [ref]$entry) -and $entry.Length -eq $File.Length -and $entry.LastWriteTicks -eq $ticks) {
+        $entry.HashAlgo = $Algorithm
+        $entry.FullHash = $FullHash
+    }
+    else {
+        $Script:FileCache[$rel] = [PSCustomObject]@{
+            RelPath        = $rel
+            Length         = $File.Length
+            LastWriteTicks = $ticks
+            SampleKey      = ''
+            HashAlgo       = $Algorithm
+            FullHash       = $FullHash
+        }
+    }
+    $Script:CacheDirty = $true
 }
 
 function Test-CategoryMatch {
@@ -205,7 +484,6 @@ function Get-SampledKey {
 function Get-FullFileHash {
     param([string]$Path, [string]$Algorithm = 'MD5')
 
-    $bufferSize = 1MB
     try {
         $stream = [System.IO.File]::OpenRead($Path)
         try {
@@ -214,22 +492,20 @@ function Get-FullFileHash {
             } else {
                 [System.Security.Cryptography.MD5]::Create()
             }
-            # Double-buffer so the final chunk (which needs TransformFinalBlock,
-            # not TransformBlock) is known before it's processed.
-            $buf = New-Object byte[] $bufferSize
-            $read = $stream.Read($buf, 0, $bufferSize)
-            while ($true) {
-                $next = New-Object byte[] $bufferSize
-                $nextRead = $stream.Read($next, 0, $bufferSize)
-                if ($nextRead -le 0) {
-                    $hasher.TransformFinalBlock($buf, 0, $read) | Out-Null
-                    break
+            try {
+                $bufSize = if ($stream.Length -gt 1MB) { 262144 } else { 4096 }
+                $buffered = [System.IO.BufferedStream]::new($stream, $bufSize)
+                try {
+                    $hashBytes = $hasher.ComputeHash($buffered)
+                    return [System.BitConverter]::ToString($hashBytes) -replace '-', ''
                 }
-                $hasher.TransformBlock($buf, 0, $read, $null, 0) | Out-Null
-                $buf = $next
-                $read = $nextRead
+                finally {
+                    $buffered.Dispose()
+                }
             }
-            return [System.BitConverter]::ToString($hasher.Hash) -replace '-', ''
+            finally {
+                $hasher.Dispose()
+            }
         }
         finally {
             $stream.Dispose()
@@ -291,15 +567,386 @@ function Get-WindowsCopyCandidateFileCount {
     return $count
 }
 
+function Get-FolderProbeList {
+    Update-ExcludeSet
+    $cachedCounts = [System.Collections.Generic.Dictionary[string, int]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($rel in $Script:FileCache.Keys) {
+        $top = Get-TopFolderKey -RelPath $rel
+        if ($cachedCounts.ContainsKey($top)) { $cachedCounts[$top]++ } else { $cachedCounts[$top] = 1 }
+    }
+
+    $rootDir = [System.IO.DirectoryInfo]::new($Script:RootPath)
+    $items = New-Object System.Collections.Generic.List[psobject]
+
+    # Immediate root files ('.')
+    $rootFileCount = 0
+    $rootBytes = [long]0
+    try {
+        foreach ($f in $rootDir.GetFiles()) {
+            if (-not (Test-IsExcludedFile $f.FullName)) {
+                if ($f.Length -ge $Script:MinFileSizeBytes -and (Test-CategoryMatch $f.Extension)) {
+                    $rootFileCount++
+                    $rootBytes += $f.Length
+                }
+            }
+        }
+    } catch {}
+
+    if ($rootFileCount -gt 0 -or $Script:FolderState.ContainsKey('.')) {
+        $st = if ($Script:FolderState.ContainsKey('.')) { $Script:FolderState['.'] } else { $null }
+        $cached = if ($cachedCounts.ContainsKey('.')) { $cachedCounts['.'] } else { 0 }
+        $rec = if ($rootFileCount -ge $Script:ProbeFileCap) { 'Heavy' } else { 'Recommended' }
+        $selected = if ($st) {
+            $st.status -eq 'in_progress'
+        } else {
+            $rec -eq 'Recommended'
+        }
+        $items.Add([PSCustomObject]@{
+            Key         = '.'
+            DisplayName = '. (root files)'
+            FileCount   = $rootFileCount
+            CapHit      = $false
+            Bytes       = $rootBytes
+            CachedCount = $cached
+            PrevStatus  = if ($st) { $st.status } else { '' }
+            Rec         = $rec
+            Selected    = $selected
+        })
+    }
+
+    try { $topDirs = @($rootDir.GetDirectories() | Where-Object { -not (Test-IsExcludedDirName $_.Name) } | Sort-Object Name) } catch { $topDirs = @() }
+    $probeSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $subIdx = 0
+    foreach ($sub in $topDirs) {
+        $subIdx++
+        if ($probeSw.ElapsedMilliseconds -ge 150) {
+            Write-InlineProgress -Text "Inspecting folders ($subIdx/$($topDirs.Count)): $($sub.Name)"
+            $probeSw.Restart()
+        }
+
+        $count = 0
+        $bytes = [long]0
+        $capHit = $false
+        $subSw = [System.Diagnostics.Stopwatch]::StartNew()
+        $stack = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
+        $stack.Push($sub)
+
+        while ($stack.Count -gt 0) {
+            $d = $stack.Pop()
+            try {
+                foreach ($childDir in $d.GetDirectories()) {
+                    if (-not (Test-IsExcludedDirName $childDir.Name)) {
+                        $stack.Push($childDir)
+                    }
+                }
+            } catch {}
+
+            try {
+                foreach ($f in $d.GetFiles()) {
+                    if (-not (Test-IsExcludedFile $f.FullName)) {
+                        if ($f.Length -ge $Script:MinFileSizeBytes -and (Test-CategoryMatch $f.Extension)) {
+                            $count++
+                            $bytes += $f.Length
+                            if ($count -ge $Script:ProbeFileCap) {
+                                $capHit = $true
+                                break
+                            }
+                        }
+                    }
+                }
+            } catch {}
+
+            if ($capHit -or $subSw.ElapsedMilliseconds -ge $Script:ProbeTimeCapMs) {
+                if ($stack.Count -gt 0) { $capHit = $true }
+                break
+            }
+        }
+
+        $st = if ($Script:FolderState.ContainsKey($sub.Name)) { $Script:FolderState[$sub.Name] } else { $null }
+        $cached = if ($cachedCounts.ContainsKey($sub.Name)) { $cachedCounts[$sub.Name] } else { 0 }
+
+        $rec = if ($Script:NotRecommendedFolderSet.Contains($sub.Name)) {
+            'NotRecommended'
+        }
+        elseif ($capHit -or $count -ge $Script:ProbeFileCap) {
+            'Heavy'
+        }
+        else {
+            'Recommended'
+        }
+
+        $selected = if ($st) {
+            $st.status -eq 'in_progress'
+        }
+        else {
+            $rec -eq 'Recommended'
+        }
+
+        $items.Add([PSCustomObject]@{
+            Key         = $sub.Name
+            DisplayName = $sub.Name
+            FileCount   = $count
+            CapHit      = $capHit
+            Bytes       = $bytes
+            CachedCount = $cached
+            PrevStatus  = if ($st) { $st.status } else { '' }
+            Rec         = $rec
+            Selected    = $selected
+        })
+    }
+    Complete-InlineProgress
+    return $items
+}
+
+function Get-FolderBadgeInfo {
+    param($Item)
+    switch ($Item.PrevStatus) {
+        'in_progress' { return @{ Label = '[RESUME]'; Color = 'Magenta' } }
+        'done'        { return @{ Label = '[DONE]'; Color = 'Cyan' } }
+        'skipped'     { return @{ Label = '[SKIPPED]'; Color = 'DarkYellow' } }
+    }
+    switch ($Item.Rec) {
+        'NotRecommended' { return @{ Label = '[SKIP REC]'; Color = 'Red' } }
+        'Heavy'          { return @{ Label = '[HEAVY]'; Color = 'Yellow' } }
+        default          { return @{ Label = '[RECOMMENDED]'; Color = 'Green' } }
+    }
+}
+
+function Select-ScanFolders {
+    param(
+        [System.Collections.Generic.List[psobject]]$Items,
+        [string]$ReasonText = ''
+    )
+
+    if (-not $Items -or $Items.Count -eq 0) { return $null }
+
+    $cursor = 0
+    $scrollTop = 0
+    $notice = $ReasonText
+    $noticeColor = 'Yellow'
+
+    $renderItemLine = {
+        param($idx, $item, $isCursor)
+        $badge = Get-FolderBadgeInfo -Item $item
+        $prefix = if ($isCursor) { ' > ' } else { '   ' }
+        $box = if ($item.Selected) { '[x]' } else { '[ ]' }
+        $countStr = if ($item.CapHit) { "$($item.FileCount)+ files" } else { "$($item.FileCount) files" }
+        $nameClip = $item.DisplayName
+        if ($nameClip.Length -gt 28) { $nameClip = $nameClip.Substring(0, 25) + '...' }
+        $cacheNote = if ($item.CachedCount -gt 0) { " ($($item.CachedCount) cached)" } else { '' }
+
+        Write-Host -NoNewline $prefix -ForegroundColor $(if ($isCursor) { 'Cyan' } else { 'Gray' })
+        Write-Host -NoNewline "$box " -ForegroundColor $(if ($item.Selected) { 'Green' } else { 'DarkGray' })
+        Write-Host -NoNewline ("{0,-28} " -f $nameClip) -ForegroundColor $(if ($isCursor) { 'White' } else { 'Gray' })
+        Write-Host -NoNewline ("{0,12} " -f $countStr) -ForegroundColor Gray
+        Write-Host -NoNewline ("{0,-13}" -f $badge.Label) -ForegroundColor $badge.Color
+        if ($cacheNote) { Write-Host -NoNewline $cacheNote -ForegroundColor Cyan }
+        Write-Host ""
+    }
+
+    if ([Console]::IsInputRedirected) {
+        while ($true) {
+            Clear-Host
+            Write-Host "  ---- Select Folders to Scan ----" -ForegroundColor Magenta
+            Write-Host "  Target: $Script:RootPath" -ForegroundColor Gray
+            Write-Host "  Legend: " -NoNewline -ForegroundColor Gray
+            Write-Host "Recommended  " -NoNewline -ForegroundColor Green
+            Write-Host "Heavy  " -NoNewline -ForegroundColor Yellow
+            Write-Host "System/App  " -NoNewline -ForegroundColor Red
+            Write-Host "Done  " -NoNewline -ForegroundColor Cyan
+            Write-Host "Resume" -ForegroundColor Magenta
+            Write-Host ""
+            for ($i = 0; $i -lt $Items.Count; $i++) {
+                Write-Host -NoNewline (" {0,2}. " -f ($i + 1)) -ForegroundColor DarkGray
+                & $renderItemLine $i $Items[$i] $false
+            }
+            Write-Host ""
+            if ($notice) { Write-Host "  $notice" -ForegroundColor $noticeColor; Write-Host ""; $notice = $null }
+            Write-Host "  Commands: <num> toggle | r=recommended | p=not-done | a=all | n=none | x=reset | Enter=start | q=cancel" -ForegroundColor Gray
+            $cmd = Read-Host "  Action"
+            if ($null -eq $cmd -or $cmd -eq 'q') { return 'CANCEL' }
+            elseif ($cmd -eq '' -or $cmd -eq 'go') {
+                $chosen = @($Items | Where-Object { $_.Selected })
+                if ($chosen.Count -eq 0) { $notice = "Select at least one folder first."; $noticeColor = 'Red'; continue }
+                break
+            }
+            elseif ($cmd -eq 'a') { foreach ($it in $Items) { $it.Selected = $true } }
+            elseif ($cmd -eq 'n') { foreach ($it in $Items) { $it.Selected = $false } }
+            elseif ($cmd -eq 'r') { foreach ($it in $Items) { $it.Selected = ($it.Rec -eq 'Recommended' -and $it.PrevStatus -ne 'done') } }
+            elseif ($cmd -eq 'p') { foreach ($it in $Items) { $it.Selected = ($it.PrevStatus -ne 'done' -and $it.Rec -ne 'NotRecommended') } }
+            elseif ($cmd -eq 'x') {
+                Reset-DlrStateAndCache
+                foreach ($it in $Items) {
+                    $it.PrevStatus = ''
+                    $it.CachedCount = 0
+                    $it.Selected = ($it.Rec -eq 'Recommended')
+                }
+                $notice = "Saved progress and cache cleared."
+                $noticeColor = 'Green'
+            }
+            elseif ($cmd -match '^\d+$') {
+                $num = [int]$cmd - 1
+                if ($num -ge 0 -and $num -lt $Items.Count) { $Items[$num].Selected = -not $Items[$num].Selected }
+            }
+        }
+    }
+    else {
+        $confirmed = $false
+        $prevVis = $true
+        try { $prevVis = [Console]::CursorVisible; [Console]::CursorVisible = $false } catch {}
+        try {
+            while (-not $confirmed) {
+                $viewHeight = 14
+                try { $viewHeight = [Math]::Max(6, [Console]::WindowHeight - 13) } catch {}
+                if ($cursor -lt $scrollTop) { $scrollTop = $cursor }
+                if ($cursor -ge ($scrollTop + $viewHeight)) { $scrollTop = $cursor - $viewHeight + 1 }
+                $endIdx = [Math]::Min($Items.Count - 1, $scrollTop + $viewHeight - 1)
+
+                Clear-Host
+                Write-Host "  ---- Select Folders to Scan ----" -ForegroundColor Magenta
+                Write-Host "  Target: $Script:RootPath" -ForegroundColor Gray
+                Write-Host "  Legend: " -NoNewline -ForegroundColor Gray
+                Write-Host "Recommended  " -NoNewline -ForegroundColor Green
+                Write-Host "Heavy (many files)  " -NoNewline -ForegroundColor Yellow
+                Write-Host "System/App  " -NoNewline -ForegroundColor Red
+                Write-Host "Done (cached)  " -NoNewline -ForegroundColor Cyan
+                Write-Host "Resume" -ForegroundColor Magenta
+                Write-Host ""
+
+                if ($scrollTop -gt 0) {
+                    Write-Host "   ... ($scrollTop more above)" -ForegroundColor DarkGray
+                }
+                for ($i = $scrollTop; $i -le $endIdx; $i++) {
+                    & $renderItemLine $i $Items[$i] ($i -eq $cursor)
+                }
+                $below = $Items.Count - 1 - $endIdx
+                if ($below -gt 0) {
+                    Write-Host "   ... ($below more below)" -ForegroundColor DarkGray
+                }
+
+                $selCount = @($Items | Where-Object { $_.Selected }).Count
+                Write-Host ""
+                Write-Host "  Selected: $selCount / $($Items.Count) folder(s)  |  Cached entries: $($Script:FileCache.Count)" -ForegroundColor White
+                if ($notice) {
+                    Write-Host "  $notice" -ForegroundColor $noticeColor
+                    $notice = $null
+                }
+                else {
+                    Write-Host "  Tip: Include [DONE] folders to catch cross-folder dupes (their hashes are cached)." -ForegroundColor DarkGray
+                }
+                Write-Host "  [Up/Down] Move  [Space] Toggle  [R] Recommended  [P] Not-Done  [A] All  [N] None" -ForegroundColor Gray
+                Write-Host "  [Enter] Start scan   [X] Reset saved state   [Q/Esc] Back" -ForegroundColor Gray
+
+                $key = [Console]::ReadKey($true)
+                switch ($key.Key) {
+                    'UpArrow'   { if ($cursor -gt 0) { $cursor-- } else { $cursor = $Items.Count - 1 } }
+                    'W'         { if ($cursor -gt 0) { $cursor-- } else { $cursor = $Items.Count - 1 } }
+                    'K'         { if ($cursor -gt 0) { $cursor-- } else { $cursor = $Items.Count - 1 } }
+                    'DownArrow' { if ($cursor -lt $Items.Count - 1) { $cursor++ } else { $cursor = 0 } }
+                    'S'         { if ($cursor -lt $Items.Count - 1) { $cursor++ } else { $cursor = 0 } }
+                    'J'         { if ($cursor -lt $Items.Count - 1) { $cursor++ } else { $cursor = 0 } }
+                    'Spacebar'  { $Items[$cursor].Selected = -not $Items[$cursor].Selected }
+                    'A'         { foreach ($it in $Items) { $it.Selected = $true } }
+                    'N'         { foreach ($it in $Items) { $it.Selected = $false } }
+                    'R'         { foreach ($it in $Items) { $it.Selected = ($it.Rec -eq 'Recommended' -and $it.PrevStatus -ne 'done') } }
+                    'P'         { foreach ($it in $Items) { $it.Selected = ($it.PrevStatus -ne 'done' -and $it.Rec -ne 'NotRecommended') } }
+                    'X'         {
+                        Reset-DlrStateAndCache
+                        foreach ($it in $Items) {
+                            $it.PrevStatus = ''
+                            $it.CachedCount = 0
+                            $it.Selected = ($it.Rec -eq 'Recommended')
+                        }
+                        $notice = "Reset saved folder state and hash cache."
+                        $noticeColor = 'Green'
+                    }
+                    'Escape'    { return 'CANCEL' }
+                    'Q'         { return 'CANCEL' }
+                    'Enter'     {
+                        $chosen = @($Items | Where-Object { $_.Selected })
+                        if ($chosen.Count -eq 0) {
+                            $notice = "Select at least one folder first (Space to toggle, Q to cancel)."
+                            $noticeColor = 'Red'
+                        }
+                        else {
+                            $confirmed = $true
+                        }
+                    }
+                }
+            }
+        }
+        finally {
+            try { [Console]::CursorVisible = $prevVis } catch {}
+        }
+    }
+
+    $selectedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($it in $Items) {
+        if ($it.Selected) {
+            [void]$selectedSet.Add($it.Key)
+            $Script:FolderState[$it.Key] = [PSCustomObject]@{
+                status         = 'in_progress'
+                fileCount      = $it.FileCount
+                capHit         = $it.CapHit
+                lastScannedUtc = (Get-Date).ToUniversalTime().ToString('o')
+            }
+        }
+        else {
+            if (-not ($Script:FolderState.ContainsKey($it.Key) -and $Script:FolderState[$it.Key].status -eq 'done')) {
+                $Script:FolderState[$it.Key] = [PSCustomObject]@{
+                    status         = 'skipped'
+                    fileCount      = $it.FileCount
+                    capHit         = $it.CapHit
+                    lastScannedUtc = (Get-Date).ToUniversalTime().ToString('o')
+                }
+            }
+        }
+    }
+    Save-DlrState
+    return $selectedSet
+}
+
 function Get-CandidateFiles {
+    param([System.Collections.Generic.HashSet[string]]$SelectedTopFolders = $null)
+
     Write-Host "  Scanning folders under: $Script:RootPath" -ForegroundColor Cyan
     Update-ExcludeSet
     $found = New-Object System.Collections.Generic.List[System.IO.FileInfo]
     $counter = 0
     $Script:CopySuffixCandidateFiles = 0
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+    $rootDir = [System.IO.DirectoryInfo]::new($Script:RootPath)
+    $includeRootFiles = ($null -eq $SelectedTopFolders) -or ($SelectedTopFolders.Contains('.'))
+
+    if ($includeRootFiles) {
+        try { $rootFiles = $rootDir.GetFiles() } catch { $rootFiles = @() }
+        $eligibleRoot = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+        foreach ($file in $rootFiles) {
+            $counter++
+            if (($counter % 100 -eq 0) -and $sw.ElapsedMilliseconds -ge 150) {
+                Write-InlineProgress -Text "Enumerating files... $counter found"
+                $sw.Restart()
+            }
+            if (-not (Test-IsExcludedFile $file.FullName)) {
+                if ($file.Length -ge $Script:MinFileSizeBytes -and (Test-CategoryMatch $file.Extension)) {
+                    $found.Add($file)
+                    $eligibleRoot.Add($file)
+                }
+            }
+        }
+        $Script:CopySuffixCandidateFiles += Get-WindowsCopyCandidateFileCount -Files $eligibleRoot
+    }
 
     $stack = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
-    $stack.Push([System.IO.DirectoryInfo]::new($Script:RootPath))
+    try { $topSubDirs = $rootDir.GetDirectories() } catch { $topSubDirs = @() }
+    foreach ($subDir in $topSubDirs) {
+        if (-not (Test-IsExcludedDirName $subDir.Name)) {
+            if ($null -eq $SelectedTopFolders -or $SelectedTopFolders.Contains($subDir.Name)) {
+                $stack.Push($subDir)
+            }
+        }
+    }
 
     while ($stack.Count -gt 0) {
         $dir = $stack.Pop()
@@ -315,8 +962,9 @@ function Get-CandidateFiles {
         $eligibleInDirectory = New-Object System.Collections.Generic.List[System.IO.FileInfo]
         foreach ($file in $files) {
             $counter++
-            if ($counter % 150 -eq 0) {
-                Write-Progress -Activity "DupeLocatr | Enumerating files" -Status "$counter files found so far..."
+            if (($counter % 100 -eq 0) -and $sw.ElapsedMilliseconds -ge 150) {
+                Write-InlineProgress -Text "Enumerating files... $counter found"
+                $sw.Restart()
             }
             if (-not (Test-IsExcludedFile $file.FullName)) {
                 if ($file.Length -ge $Script:MinFileSizeBytes) {
@@ -330,7 +978,7 @@ function Get-CandidateFiles {
         $Script:CopySuffixCandidateFiles += Get-WindowsCopyCandidateFileCount -Files $eligibleInDirectory
     }
 
-    Write-Progress -Activity "DupeLocatr | Enumerating files" -Completed
+    Complete-InlineProgress
     Write-Host "  Total files considered: $($found.Count)" -ForegroundColor Gray
     return $found
 }
@@ -378,7 +1026,8 @@ function Invoke-DlrParallelStage {
         [scriptblock]$Worker,
         [string]$ActivityName,
         [int]$MaxThreads,
-        [int]$MinParallelThreshold = 32
+        [int]$MinParallelThreshold = 32,
+        [scriptblock]$OnBatch = $null
     )
 
     $total = $Files.Count
@@ -389,181 +1038,386 @@ function Invoke-DlrParallelStage {
 
     if ($total -lt $MinParallelThreshold -or $MaxThreads -le 1) {
         $i = 0
+        $batch = New-Object System.Collections.Generic.List[psobject]
         foreach ($f in $Files) {
             $i++
-            if ($sw.ElapsedMilliseconds -ge 200 -or $i -eq $total) {
-                Write-Progress -Activity $ActivityName -Status "$i / $total : $($f.Name)" -PercentComplete ([Math]::Round(($i / $total) * 100))
+            $res = & $Worker $f
+            $results.Add($res)
+            $batch.Add($res)
+            if ($OnBatch -and ($batch.Count -ge 200 -or $i -eq $total)) {
+                & $OnBatch $batch
+                $batch.Clear()
+            }
+            if ($sw.ElapsedMilliseconds -ge 150 -or $i -eq $total) {
+                Write-InlineProgress -Text $f.Name -Current $i -Total $total
                 $sw.Restart()
             }
-            $results.Add((& $Worker $f))
         }
-        Write-Progress -Activity $ActivityName -Completed
+        Complete-InlineProgress
         return $results
     }
 
     $pool = New-DlrRunspacePool -MaxThreads $MaxThreads
+    $workers = New-Object System.Collections.Generic.List[psobject]
     try {
-        $workerText = $Worker.ToString()
-        $pending = New-Object System.Collections.Generic.List[psobject]
-        foreach ($f in $Files) {
+        $inQueue = [System.Collections.Concurrent.ConcurrentQueue[System.IO.FileInfo]]::new()
+        foreach ($f in $Files) { $inQueue.Enqueue($f) }
+        $outQueue = [System.Collections.Concurrent.ConcurrentQueue[psobject]]::new()
+
+        $workerLoopText = @"
+param(`$inQueue, `$outQueue)
+`$fn = { $($Worker.ToString()) }
+`$f = `$null
+while (`$inQueue.TryDequeue([ref]`$f)) {
+    try {
+        `$res = & `$fn `$f
+        if (`$null -ne `$res) { `$outQueue.Enqueue(`$res) }
+    }
+    catch {
+        `$outQueue.Enqueue([PSCustomObject]@{ File = `$f; Result = `$null })
+    }
+}
+"@
+        $workerCount = [Math]::Min([Math]::Max(1, $MaxThreads), $total)
+        for ($w = 0; $w -lt $workerCount; $w++) {
             $ps = [powershell]::Create()
             $ps.RunspacePool = $pool
-            [void]$ps.AddScript($workerText).AddArgument($f)
+            [void]$ps.AddScript($workerLoopText).AddArgument($inQueue).AddArgument($outQueue)
             $handle = $ps.BeginInvoke()
-            $pending.Add([PSCustomObject]@{ PS = $ps; Handle = $handle })
+            $workers.Add([PSCustomObject]@{ PS = $ps; Handle = $handle })
         }
 
         $completedCount = 0
-        while ($pending.Count -gt 0) {
-            for ($idx = $pending.Count - 1; $idx -ge 0; $idx--) {
-                $item = $pending[$idx]
-                if ($item.Handle.IsCompleted) {
-                    try {
-                        $out = $item.PS.EndInvoke($item.Handle)
-                        foreach ($o in $out) { $results.Add($o) }
-                    }
-                    catch {
-                        # A single file's worker failing (deleted mid-scan, path too long, etc.)
-                        # must not abort the rest of the scan - just drop that file's result.
-                    }
-                    $item.PS.Dispose()
-                    $pending.RemoveAt($idx)
-                    $completedCount++
+        $batch = New-Object System.Collections.Generic.List[psobject]
+        while ($true) {
+            $item = $null
+            while ($outQueue.TryDequeue([ref]$item)) {
+                $results.Add($item)
+                $batch.Add($item)
+                $completedCount++
+            }
+            if ($OnBatch -and $batch.Count -ge 200) {
+                & $OnBatch $batch
+                $batch.Clear()
+            }
+
+            $allDone = $true
+            for ($idx = $workers.Count - 1; $idx -ge 0; $idx--) {
+                $wk = $workers[$idx]
+                if ($wk.Handle.IsCompleted) {
+                    try { [void]$wk.PS.EndInvoke($wk.Handle) } catch {}
+                    $wk.PS.Dispose()
+                    $workers.RemoveAt($idx)
+                }
+                else {
+                    $allDone = $false
                 }
             }
-            if ($sw.ElapsedMilliseconds -ge 200 -or $pending.Count -eq 0) {
-                Write-Progress -Activity $ActivityName -Status "$completedCount / $total" -PercentComplete ([Math]::Round(($completedCount / $total) * 100))
+
+            if ($sw.ElapsedMilliseconds -ge 150 -or $allDone) {
+                Write-InlineProgress -Text $ActivityName -Current $completedCount -Total $total
                 $sw.Restart()
             }
-            if ($pending.Count -gt 0) { Start-Sleep -Milliseconds 25 }
+            if ($allDone -and $outQueue.IsEmpty) { break }
+            Start-Sleep -Milliseconds 25
         }
-        Write-Progress -Activity $ActivityName -Completed
+        if ($OnBatch -and $batch.Count -gt 0) {
+            & $OnBatch $batch
+            $batch.Clear()
+        }
+        Complete-InlineProgress
     }
     finally {
+        foreach ($wk in $workers) {
+            try { $wk.PS.Stop() } catch {}
+            try { $wk.PS.Dispose() } catch {}
+        }
         $pool.Close()
         $pool.Dispose()
     }
     return $results
 }
 
+function Prune-WalkedFolderCache {
+    param(
+        [System.Collections.Generic.List[System.IO.FileInfo]]$SeenFiles,
+        [System.Collections.Generic.HashSet[string]]$WalkedTopFolders
+    )
+    if ($Script:FileCache.Count -eq 0) { return }
+    $seenRel = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($f in $SeenFiles) { [void]$seenRel.Add((Get-RelativeRootPath -FullPath $f.FullName)) }
+
+    $toRemove = New-Object System.Collections.Generic.List[string]
+    foreach ($rel in $Script:FileCache.Keys) {
+        if ($seenRel.Contains($rel)) { continue }
+        $top = Get-TopFolderKey -RelPath $rel
+        if ($null -eq $WalkedTopFolders -or $WalkedTopFolders.Contains($top)) {
+            $toRemove.Add($rel)
+        }
+    }
+    foreach ($r in $toRemove) {
+        [void]$Script:FileCache.Remove($r)
+        $Script:CacheDirty = $true
+    }
+}
+
+function Complete-WalkedFolderStates {
+    param(
+        [System.Collections.Generic.List[System.IO.FileInfo]]$AllFiles,
+        [System.Collections.Generic.HashSet[string]]$SelectedTopFolders
+    )
+    $countsByTop = [System.Collections.Generic.Dictionary[string, int]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($f in $AllFiles) {
+        $top = Get-TopFolderKey -RelPath (Get-RelativeRootPath -FullPath $f.FullName)
+        if ($countsByTop.ContainsKey($top)) { $countsByTop[$top]++ } else { $countsByTop[$top] = 1 }
+    }
+    $nowUtc = (Get-Date).ToUniversalTime().ToString('o')
+    if ($null -ne $SelectedTopFolders) {
+        foreach ($k in $SelectedTopFolders) {
+            $c = if ($countsByTop.ContainsKey($k)) { $countsByTop[$k] } else { 0 }
+            $Script:FolderState[$k] = [PSCustomObject]@{ status = 'done'; fileCount = $c; capHit = $false; lastScannedUtc = $nowUtc }
+        }
+    }
+    else {
+        foreach ($k in $countsByTop.Keys) {
+            $Script:FolderState[$k] = [PSCustomObject]@{ status = 'done'; fileCount = $countsByTop[$k]; capHit = $false; lastScannedUtc = $nowUtc }
+        }
+    }
+    Save-DlrState
+}
+
 function Find-Duplicates {
-    $allFiles = Get-CandidateFiles
-    if ($allFiles.Count -eq 0) {
-        Write-Host "  No files found to compare." -ForegroundColor Yellow
-        return $null
+    param(
+        [System.Collections.Generic.HashSet[string]]$SelectedTopFolders = $null,
+        [switch]$AutoSelectOnLarge
+    )
+
+    $hasState = Load-DlrState
+    Load-DlrCache
+
+    if ($null -eq $SelectedTopFolders -and $AutoSelectOnLarge) {
+        $probeList = Get-FolderProbeList
+        $totalProbed = 0
+        $anyCap = $false
+        foreach ($p in $probeList) {
+            $totalProbed += $p.FileCount
+            if ($p.CapHit) { $anyCap = $true }
+        }
+        if ($probeList.Count -ge 2 -and ($hasState -or $anyCap -or $totalProbed -ge $Script:LargeFolderPromptThreshold)) {
+            $reason = if ($hasState) {
+                "Loaded saved progress from .dupelocatr.json. Reselect folders or press Enter to continue."
+            }
+            else {
+                "Large folder tree detected ($totalProbed+ files). Uncheck heavy/unwanted folders to avoid freezing."
+            }
+            $choice = Select-ScanFolders -Items $probeList -ReasonText $reason
+            if ($choice -is [string] -and $choice -eq 'CANCEL') { return 'CANCELLED' }
+            $SelectedTopFolders = $choice
+            Write-Banner
+        }
     }
 
-    # ---- Stage 1: group by size (instant) ----
-    Write-Host "  Stage 1/3: grouping by file size..." -ForegroundColor Cyan
-    $sizeCandidates = Group-FilesBySize -Files $allFiles
+    $scanSw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $allFiles = Get-CandidateFiles -SelectedTopFolders $SelectedTopFolders
+        if ($allFiles.Count -eq 0) {
+            Complete-WalkedFolderStates -AllFiles $allFiles -SelectedTopFolders $SelectedTopFolders
+            $Script:LastScanDuration = $scanSw.Elapsed
+            Write-Host "  No files found to compare." -ForegroundColor Yellow
+            return $null
+        }
 
-    if ($Script:CopySuffixCandidateFiles -gt 0) {
-        Write-Host "  $($Script:CopySuffixCandidateFiles) file(s) share a Windows copy-style name in the same folder; content will still be verified by hash." -ForegroundColor Gray
-    }
+        Prune-WalkedFolderCache -SeenFiles $allFiles -WalkedTopFolders $SelectedTopFolders
 
-    if ($sizeCandidates.Count -eq 0) {
-        Write-Host "  Every file has a unique size - nothing to compare further." -ForegroundColor Yellow
-        return $null
-    }
-    Write-Host "  $($sizeCandidates.Count) file(s) share a size with at least one other file." -ForegroundColor Gray
+        # ---- Stage 1: group by size (instant) ----
+        Write-Host "  Stage 1/3: grouping by file size..." -ForegroundColor Cyan
+        $sizeCandidates = Group-FilesBySize -Files $allFiles
 
-    $resolvedMaxThreads = if ($Script:MaxThreads -gt 0) { $Script:MaxThreads } else { [Math]::Min(8, [Environment]::ProcessorCount) }
+        if ($Script:CopySuffixCandidateFiles -gt 0) {
+            Write-Host "  $($Script:CopySuffixCandidateFiles) file(s) share a Windows copy-style name in the same folder; content will still be verified by hash." -ForegroundColor Gray
+        }
 
-    # ---- Stage 2: tiered sampling (small files bypass directly to Stage 3) ----
-    Write-Host "  Stage 2/3: tiered content sampling..." -ForegroundColor Cyan
-    $directQueue = New-Object System.Collections.Generic.List[System.IO.FileInfo]  # < 10 MB
-    $sampleMap   = @{}                                                              # >= 10 MB
+        if ($sizeCandidates.Count -eq 0) {
+            Complete-WalkedFolderStates -AllFiles $allFiles -SelectedTopFolders $SelectedTopFolders
+            $Script:LastScanDuration = $scanSw.Elapsed
+            Write-Host "  Every file has a unique size - nothing to compare further." -ForegroundColor Yellow
+            return $null
+        }
+        Write-Host "  $($sizeCandidates.Count) file(s) share a size with at least one other file." -ForegroundColor Gray
 
-    # $Script:SmallFileLimitBytes / LargeFileLimitBytes / SampleBytes aren't visible inside a
-    # worker runspace (Get-SampledKey's parameter defaults would silently resolve to $null
-    # there), so bake the current values in as literals instead of relying on the defaults.
-    $stage2Worker = [scriptblock]::Create(@"
+        $resolvedMaxThreads = if ($Script:MaxThreads -gt 0) { $Script:MaxThreads } else { [Math]::Min(8, [Environment]::ProcessorCount) }
+
+        # ---- Stage 2: tiered sampling (small files bypass directly to Stage 3; reuse cached sample keys) ----
+        Write-Host "  Stage 2/3: tiered content sampling..." -ForegroundColor Cyan
+        $directQueue = New-Object System.Collections.Generic.List[System.IO.FileInfo]  # < 10 MB
+        $sampleMap   = @{}                                                              # >= 10 MB
+        $toSample    = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+        $sampleCachedHits = 0
+
+        foreach ($f in $sizeCandidates) {
+            if ($f.Length -lt $Script:SmallFileLimitBytes) {
+                $directQueue.Add($f)
+                continue
+            }
+            $cached = Get-CachedFileEntry -File $f
+            if ($cached -and -not [string]::IsNullOrEmpty($cached.SampleKey)) {
+                $sampleCachedHits++
+                $key = "$($f.Length)_$($cached.SampleKey)"
+                if (-not $sampleMap.ContainsKey($key)) {
+                    $sampleMap[$key] = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+                }
+                $sampleMap[$key].Add($f)
+            }
+            else {
+                $toSample.Add($f)
+            }
+        }
+
+        if ($toSample.Count -gt 0) {
+            $stage2Worker = [scriptblock]::Create(@"
 param(`$f)
 `$key = Get-SampledKey -Path `$f.FullName -FileLength `$f.Length -SmallFileLimitBytes $($Script:SmallFileLimitBytes) -LargeFileLimitBytes $($Script:LargeFileLimitBytes) -SampleBytes $($Script:SampleBytes)
 [PSCustomObject]@{ File = `$f; Result = `$key }
 "@)
-    $sampleResults = Invoke-DlrParallelStage -Files $sizeCandidates -Worker $stage2Worker -ActivityName "DupeLocatr | Tiered sampling" -MaxThreads $resolvedMaxThreads
-
-    foreach ($r in $sampleResults) {
-        $f = $r.File
-        $sampleKey = $r.Result
-        if ($sampleKey -eq "SMALL") {
-            # Tier 1: small file → queue for direct full hash
-            $directQueue.Add($f)
-        }
-        elseif ($null -ne $sampleKey) {
-            # Tier 2 / Tier 3: medium or large file → group by sample fingerprint
-            $key = "$($f.Length)_$sampleKey"
-            if (-not $sampleMap.ContainsKey($key)) {
-                $sampleMap[$key] = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+            $Script:SampleBatchCount = 0
+            $onSampleBatch = {
+                param($items)
+                foreach ($it in $items) {
+                    if ($it.Result -and $it.Result -ne 'SMALL') {
+                        Set-CachedSampleKey -File $it.File -SampleKey $it.Result
+                        $Script:SampleBatchCount++
+                    }
+                }
+                if ($Script:SampleBatchCount -ge 200) {
+                    Save-DlrCache
+                    $Script:SampleBatchCount = 0
+                }
             }
-            $sampleMap[$key].Add($f)
-        }
-    }
+            $sampleResults = Invoke-DlrParallelStage -Files $toSample -Worker $stage2Worker -ActivityName "Sampling" -MaxThreads $resolvedMaxThreads -OnBatch $onSampleBatch
 
-    $fullCandidates = New-Object System.Collections.Generic.List[System.IO.FileInfo]
-    # Direct-queue small files always advance to full hash
-    foreach ($item in $directQueue) { $fullCandidates.Add($item) }
-    # Medium/large files only advance if their sample fingerprint is shared
-    foreach ($key in $sampleMap.Keys) {
-        if ($sampleMap[$key].Count -gt 1) {
-            foreach ($item in $sampleMap[$key]) { $fullCandidates.Add($item) }
-        }
-    }
-
-    if ($fullCandidates.Count -eq 0) {
-        Write-Host "  Sampling found no content matches." -ForegroundColor Yellow
-        return $null
-    }
-    $smallCount  = $directQueue.Count
-    $sampleCount = $fullCandidates.Count - $smallCount
-    Write-Host "  $smallCount small file(s) queued for direct hash; $sampleCount larger file(s) passed sample check." -ForegroundColor Gray
-
-    # ---- Stage 3: full hash confirmation ----
-    Write-Host "  Stage 3/3: confirming with a full $Script:HashAlgo hash..." -ForegroundColor Cyan
-    $fullMap = @{}
-
-    # $Script:HashAlgo isn't visible inside a worker runspace, so bake it in as a literal.
-    $hashAlgoLiteral = $Script:HashAlgo
-    $stage3Worker = [scriptblock]::Create(
-        "param(`$f) `$h = Get-FullFileHash -Path `$f.FullName -Algorithm '$hashAlgoLiteral'; [PSCustomObject]@{ File = `$f; Result = `$h }"
-    )
-    $hashResults = Invoke-DlrParallelStage -Files $fullCandidates -Worker $stage3Worker -ActivityName "DupeLocatr | Verifying duplicates" -MaxThreads $resolvedMaxThreads
-
-    foreach ($r in $hashResults) {
-        $f = $r.File
-        $h = $r.Result
-        if ($h) {
-            $key = "$($f.Length)_$h"
-            if (-not $fullMap.ContainsKey($key)) {
-                $fullMap[$key] = New-Object System.Collections.Generic.List[System.IO.FileInfo]
-            }
-            $fullMap[$key].Add($f)
-        }
-    }
-
-    # ---- Build result groups ----
-    $results = @()
-    foreach ($key in $fullMap.Keys) {
-        $group = $fullMap[$key]
-        if ($group.Count -gt 1) {
-            $sorted = switch ($Script:KeepStrategy) {
-                'Oldest' { $group | Sort-Object LastWriteTime }
-                'Newest' { $group | Sort-Object LastWriteTime -Descending }
-                'ShortestPath' { $group | Sort-Object { $_.FullName.Length } }
-                default { $group | Sort-Object FullName }
-            }
-            $keep = $sorted[0]
-            $dupes = @($sorted | Select-Object -Skip 1)
-            $results += [PSCustomObject]@{
-                Hash           = $key
-                SizeEach       = $keep.Length
-                KeepFile       = $keep
-                DuplicateFiles = $dupes
+            foreach ($r in $sampleResults) {
+                $f = $r.File
+                $sampleKey = $r.Result
+                if ($null -ne $sampleKey -and $sampleKey -ne 'SMALL') {
+                    $key = "$($f.Length)_$sampleKey"
+                    if (-not $sampleMap.ContainsKey($key)) {
+                        $sampleMap[$key] = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+                    }
+                    $sampleMap[$key].Add($f)
+                }
             }
         }
+        if ($sampleCachedHits -gt 0) {
+            Write-Host "  Reused $sampleCachedHits cached sample(s); sampled $($toSample.Count) file(s)." -ForegroundColor Gray
+        }
+
+        $fullCandidates = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+        foreach ($item in $directQueue) { $fullCandidates.Add($item) }
+        foreach ($key in $sampleMap.Keys) {
+            if ($sampleMap[$key].Count -gt 1) {
+                foreach ($item in $sampleMap[$key]) { $fullCandidates.Add($item) }
+            }
+        }
+
+        if ($fullCandidates.Count -eq 0) {
+            Complete-WalkedFolderStates -AllFiles $allFiles -SelectedTopFolders $SelectedTopFolders
+            $Script:LastScanDuration = $scanSw.Elapsed
+            Write-Host "  Sampling found no content matches." -ForegroundColor Yellow
+            return $null
+        }
+        $smallCount  = $directQueue.Count
+        $sampleCount = $fullCandidates.Count - $smallCount
+        Write-Host "  $smallCount small file(s) queued for direct hash; $sampleCount larger file(s) passed sample check." -ForegroundColor Gray
+
+        # ---- Stage 3: full hash confirmation (reuses cached full hashes) ----
+        Write-Host "  Stage 3/3: confirming with a full $Script:HashAlgo hash..." -ForegroundColor Cyan
+        $fullMap = @{}
+        $toHash = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+        $hashCachedHits = 0
+
+        foreach ($f in $fullCandidates) {
+            $cached = Get-CachedFileEntry -File $f
+            if ($cached -and $cached.HashAlgo -eq $Script:HashAlgo -and -not [string]::IsNullOrEmpty($cached.FullHash)) {
+                $hashCachedHits++
+                $key = "$($f.Length)_$($cached.FullHash)"
+                if (-not $fullMap.ContainsKey($key)) {
+                    $fullMap[$key] = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+                }
+                $fullMap[$key].Add($f)
+            }
+            else {
+                $toHash.Add($f)
+            }
+        }
+
+        if ($toHash.Count -gt 0) {
+            $hashAlgoLiteral = $Script:HashAlgo
+            $stage3Worker = [scriptblock]::Create(
+                "param(`$f) `$h = Get-FullFileHash -Path `$f.FullName -Algorithm '$hashAlgoLiteral'; [PSCustomObject]@{ File = `$f; Result = `$h }"
+            )
+            $Script:HashBatchCount = 0
+            $onHashBatch = {
+                param($items)
+                foreach ($it in $items) {
+                    if ($it.Result) {
+                        Set-CachedFullHash -File $it.File -Algorithm $Script:HashAlgo -FullHash $it.Result
+                        $Script:HashBatchCount++
+                    }
+                }
+                if ($Script:HashBatchCount -ge 200) {
+                    Save-DlrCache
+                    $Script:HashBatchCount = 0
+                }
+            }
+            $hashResults = Invoke-DlrParallelStage -Files $toHash -Worker $stage3Worker -ActivityName "Hashing" -MaxThreads $resolvedMaxThreads -OnBatch $onHashBatch
+
+            foreach ($r in $hashResults) {
+                $f = $r.File
+                $h = $r.Result
+                if ($h) {
+                    $key = "$($f.Length)_$h"
+                    if (-not $fullMap.ContainsKey($key)) {
+                        $fullMap[$key] = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+                    }
+                    $fullMap[$key].Add($f)
+                }
+            }
+        }
+        if ($hashCachedHits -gt 0) {
+            Write-Host "  Reused $hashCachedHits cached hash(es); hashed $($toHash.Count) file(s)." -ForegroundColor Gray
+        }
+
+        # ---- Build result groups ----
+        $results = @()
+        foreach ($key in $fullMap.Keys) {
+            $group = $fullMap[$key]
+            if ($group.Count -gt 1) {
+                $sorted = switch ($Script:KeepStrategy) {
+                    'Oldest' { $group | Sort-Object LastWriteTime }
+                    'Newest' { $group | Sort-Object LastWriteTime -Descending }
+                    'ShortestPath' { $group | Sort-Object { $_.FullName.Length } }
+                    default { $group | Sort-Object FullName }
+                }
+                $keep = $sorted[0]
+                $dupes = @($sorted | Select-Object -Skip 1)
+                $results += [PSCustomObject]@{
+                    Hash           = $key
+                    SizeEach       = $keep.Length
+                    KeepFile       = $keep
+                    DuplicateFiles = $dupes
+                }
+            }
+        }
+
+        # Mark walked top-level folders as done in .dupelocatr.json
+        Complete-WalkedFolderStates -AllFiles $allFiles -SelectedTopFolders $SelectedTopFolders
+
+        $Script:LastScanDuration = $scanSw.Elapsed
+        return $results
     }
-    return $results
+    finally {
+        Save-DlrCache
+    }
 }
 
 # ======================================================================
@@ -589,15 +1443,21 @@ function Write-DuplicateLog {
 
 function Show-DetailedList {
     param($Results)
+    $Results = @($Results)
     Clear-Host
-    Write-Host "  ---- Duplicate Details ----" -ForegroundColor Magenta
+    Write-Host "  ---- Duplicate Details ($($Results.Count) group(s)) ----" -ForegroundColor Magenta
     $n = 1
     foreach ($grp in $Results) {
         Write-Host ""
         Write-Host "  Group $n  (size each: $(Format-Size $grp.SizeEach))" -ForegroundColor Cyan
-        Write-Host "    KEEP  -> $($grp.KeepFile.FullName)" -ForegroundColor Green
+        Write-Host "    KEEP  -> $(Get-DisplayPath $grp.KeepFile.FullName)" -ForegroundColor Green
         foreach ($d in $grp.DuplicateFiles) {
-            Write-Host "    DUPE  -> $($d.FullName)" -ForegroundColor Yellow
+            Write-Host "    DUPE  -> $(Get-DisplayPath $d.FullName)" -ForegroundColor Yellow
+        }
+        if (($n % 10 -eq 0) -and ($n -lt $Results.Count)) {
+            Write-Host ""
+            $nav = Read-Host "  Showing $n of $($Results.Count) groups - press Enter for next 10, or 'q' to go back"
+            if ($nav -eq 'q') { return }
         }
         $n++
     }
@@ -618,9 +1478,7 @@ function Export-DuplicateReport {
         $n++
     }
     $rows | Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding UTF8
-    Write-Host ""
-    Write-Host "  Report saved to: $csvPath" -ForegroundColor Green
-    Start-Sleep -Seconds 1
+    return $csvPath
 }
 
 # ======================================================================
@@ -640,7 +1498,6 @@ function Invoke-MoveDuplicates {
     $confirm = Read-Host "  Type Y to continue, anything else to cancel"
     if ($confirm -ne 'Y' -and $confirm -ne 'y') {
         Write-Host "  Cancelled. No files were moved." -ForegroundColor Gray
-        Start-Sleep -Seconds 1
         return
     }
 
@@ -652,9 +1509,13 @@ function Invoke-MoveDuplicates {
     $i = 0
     $moved = 0
     $errors = 0
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     foreach ($f in $allDupes) {
         $i++
-        Write-Progress -Activity "DupeLocatr | Moving duplicates" -Status "$i / $count : $($f.Name)" -PercentComplete ([Math]::Round(($i / $count) * 100))
+        if ($sw.ElapsedMilliseconds -ge 150 -or $i -eq $count) {
+            Write-InlineProgress -Text "Moving $($f.Name)" -Current $i -Total $count
+            $sw.Restart()
+        }
 
         $destName = $f.Name
         $destPath = Join-Path $destFolder $destName
@@ -687,7 +1548,7 @@ function Invoke-MoveDuplicates {
             $errors++
         }
     }
-    Write-Progress -Activity "DupeLocatr | Moving duplicates" -Completed
+    Complete-InlineProgress
 
     Write-Host ""
     Write-Host "  Done. Moved $moved file(s), $errors error(s)." -ForegroundColor Green
@@ -712,16 +1573,19 @@ function Invoke-DeleteDuplicates {
     $confirm = Read-Host "  Type YES (all caps) to confirm, anything else cancels"
     if ($confirm -cne 'YES') {
         Write-Host "  Cancelled. No files were deleted." -ForegroundColor Gray
-        Start-Sleep -Seconds 1
         return
     }
 
     $i = 0
     $deleted = 0
     $errors = 0
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     foreach ($f in $allDupes) {
         $i++
-        Write-Progress -Activity "DupeLocatr | Deleting duplicates" -Status "$i / $count : $($f.Name)" -PercentComplete ([Math]::Round(($i / $count) * 100))
+        if ($sw.ElapsedMilliseconds -ge 150 -or $i -eq $count) {
+            Write-InlineProgress -Text "Deleting $($f.Name)" -Current $i -Total $count
+            $sw.Restart()
+        }
         try {
             if ($hasVB) {
                 [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(
@@ -739,7 +1603,7 @@ function Invoke-DeleteDuplicates {
             $errors++
         }
     }
-    Write-Progress -Activity "DupeLocatr | Deleting duplicates" -Completed
+    Complete-InlineProgress
 
     Write-Host ""
     Write-Host "  Done. Deleted $deleted file(s), $errors error(s)." -ForegroundColor Green
@@ -753,7 +1617,8 @@ function Invoke-DeleteDuplicates {
 function Show-ScanResults {
     param($Results)
 
-    if (-not $Results -or $Results.Count -eq 0) {
+    if ($null -eq $Results) { $Results = @() } else { $Results = @($Results) }
+    if ($Results.Count -eq 0) {
         Write-Host ""
         Write-Host "  No duplicate files found. This folder looks clean." -ForegroundColor Green
         Read-Host "  Press Enter to return to the menu" | Out-Null
@@ -766,14 +1631,22 @@ function Show-ScanResults {
     Write-DuplicateLog -Results $Results
 
     $done = $false
+    $scanNotice = $null
+    $scanNoticeColor = 'Green'
     while (-not $done) {
         Write-Host ""
         Write-Host "  ===================== SCAN COMPLETE =====================" -ForegroundColor Magenta
         Write-Host "   Duplicate groups found : $($Results.Count)" -ForegroundColor White
         Write-Host "   Duplicate files found  : $totalDupeFiles" -ForegroundColor Yellow
         Write-Host "   Space that can be freed: $(Format-Size $totalDupeSize)" -ForegroundColor Yellow
+        Write-Host "   Scan duration          : $(Format-Duration $Script:LastScanDuration)" -ForegroundColor Gray
         Write-Host "  ===========================================================" -ForegroundColor Magenta
         Write-Host ""
+        if ($scanNotice) {
+            Write-Host "  $scanNotice" -ForegroundColor $scanNoticeColor
+            Write-Host ""
+            $scanNotice = $null
+        }
         Write-Host "  What would you like to do?" -ForegroundColor Cyan
         Write-Host "   [1] View the detailed list"
         Write-Host "   [2] Move duplicates to '$Script:DupeFolderName' folder (safe, undoable)"
@@ -785,15 +1658,24 @@ function Show-ScanResults {
             '1' { Show-DetailedList -Results $Results }
             '2' { Invoke-MoveDuplicates -Results $Results; $done = $true }
             '3' { Invoke-DeleteDuplicates -Results $Results; $done = $true }
-            '4' { Export-DuplicateReport -Results $Results }
+            '4' {
+                $csvPath = Export-DuplicateReport -Results $Results
+                $scanNotice = "Report saved to: $csvPath"
+                $scanNoticeColor = 'Green'
+            }
             '5' { $done = $true }
-            default { Write-Host "  Invalid choice." -ForegroundColor Red }
+            default {
+                $scanNotice = "Invalid choice. Please enter 1-5."
+                $scanNoticeColor = 'Red'
+            }
         }
     }
 }
 
 function Show-SettingsMenu {
     $back = $false
+    $notice = $null
+    $noticeColor = 'Red'
     while (-not $back) {
         Clear-Host
         Write-Host "  ---- Settings ----" -ForegroundColor Magenta
@@ -806,6 +1688,11 @@ function Show-SettingsMenu {
         Write-Host "   [6] Parallel threads      : $threadLabel"
         Write-Host "   [7] Back to main menu"
         Write-Host ""
+        if ($notice) {
+            Write-Host "  $notice" -ForegroundColor $noticeColor
+            Write-Host ""
+            $notice = $null
+        }
         $c = Read-Host "  Choose an option (1-7)"
         switch ($c) {
             '1' {
@@ -834,8 +1721,8 @@ function Show-SettingsMenu {
                     $Script:CategoryFilter = $cat
                 }
                 else {
-                    Write-Host "  Unknown category, keeping '$Script:CategoryFilter'." -ForegroundColor Red
-                    Start-Sleep -Seconds 1
+                    $notice = "Unknown category '$cat', keeping '$Script:CategoryFilter'."
+                    $noticeColor = 'Red'
                 }
             }
             '4' {
@@ -861,12 +1748,12 @@ function Show-SettingsMenu {
                     $Script:MaxThreads = [int]$t
                 }
                 else {
-                    Write-Host "  Invalid value, keeping current setting." -ForegroundColor Red
-                    Start-Sleep -Seconds 1
+                    $notice = "Invalid thread count '$t', keeping current setting."
+                    $noticeColor = 'Red'
                 }
             }
             '7' { $back = $true }
-            default { Write-Host "  Invalid choice." -ForegroundColor Red; Start-Sleep -Seconds 1 }
+            default { $notice = "Invalid choice. Please enter 1-7."; $noticeColor = 'Red' }
         }
     }
 }
@@ -880,33 +1767,68 @@ function Show-Help {
     Write-Host "  Without the shim:  powershell -File DupeLocatr.ps1 [-Path <folder>] [-Help]" -ForegroundColor Gray
     Write-Host ""
     Write-Host "  MENU" -ForegroundColor Magenta
-    Write-Host "   [1] Start duplicate scan   [2] Settings   [3] View log   [4] Help   [5] Exit" -ForegroundColor White
+    Write-Host "   [1] Scan   [2] Choose folders / resume   [3] Settings   [4] View log   [5] Help   [6] Exit" -ForegroundColor White
     Write-Host ""
 }
 
 function Show-MainMenu {
     $exit = $false
+    $menuNotice = $null
     while (-not $exit) {
         Write-Banner
-        Write-Host "  Target folder: $Script:RootPath" -ForegroundColor Gray
-        Write-Host "  *We will also scan every subfolder in the current directory" -ForegroundColor Green
+        $threadSummary = if ($Script:MaxThreads -gt 0) { "$Script:MaxThreads" } else { "Auto" }
+        $hasSavedState = [System.IO.File]::Exists($Script:StatePath)
+        $stateLabel = if ($hasSavedState) { " | State: Saved (.dupelocatr.json)" } else { "" }
+        Write-Host "  Target : $Script:RootPath (includes subfolders)" -ForegroundColor Gray
+        Write-Host "  Config : $Script:HashAlgo | Keep: $Script:KeepStrategy | Filter: $Script:CategoryFilter | Threads: $threadSummary$stateLabel" -ForegroundColor Gray
         Write-Host ""
+        if ($menuNotice) {
+            Write-Host "  $menuNotice" -ForegroundColor Red
+            Write-Host ""
+            $menuNotice = $null
+        }
+        $folderOptLabel = if ($hasSavedState) { "   [2] Choose folders / resume saved progress" } else { "   [2] Choose folders to scan" }
         Write-Host "   [1] Start duplicate scan"
-        Write-Host "   [2] Settings"
-        Write-Host "   [3] View log file"
-        Write-Host "   [4] About / help"
-        Write-Host "   [5] Exit"
+        Write-Host $folderOptLabel
+        Write-Host "   [3] Settings"
+        Write-Host "   [4] View log file"
+        Write-Host "   [5] About / help"
+        Write-Host "   [6] Exit"
         Write-Host ""
-        $choice = Read-Host "  Choose an option (1-5)"
+        $choice = Read-Host "  Choose an option (1-6)"
         switch ($choice) {
             '1' {
-                Clear-Host
                 Write-Banner
-                $results = Find-Duplicates
-                Show-ScanResults -Results $results
+                $results = Find-Duplicates -AutoSelectOnLarge
+                if (-not ($results -is [string] -and $results -eq 'CANCELLED')) {
+                    Show-ScanResults -Results $results
+                }
             }
-            '2' { Show-SettingsMenu }
-            '3' {
+            '2' {
+                Write-Banner
+                $hasState = Load-DlrState
+                Load-DlrCache
+                $probeList = Get-FolderProbeList
+                if (-not $probeList -or $probeList.Count -eq 0) {
+                    $menuNotice = "No scannable files or subfolders found under $Script:RootPath."
+                    continue
+                }
+                $reason = if ($hasState) {
+                    "Loaded saved progress from .dupelocatr.json. Toggle folders or press Enter to scan."
+                } else {
+                    "Choose which folders to include or skip for this run."
+                }
+                $chosen = Select-ScanFolders -Items $probeList -ReasonText $reason
+                if (-not ($chosen -is [string] -and $chosen -eq 'CANCEL')) {
+                    Write-Banner
+                    $results = Find-Duplicates -SelectedTopFolders $chosen
+                    if (-not ($results -is [string] -and $results -eq 'CANCELLED')) {
+                        Show-ScanResults -Results $results
+                    }
+                }
+            }
+            '3' { Show-SettingsMenu }
+            '4' {
                 Clear-Host
                 Write-Host "  ---- Log File ----" -ForegroundColor Magenta
                 if (Test-Path -LiteralPath $Script:LogPath) {
@@ -918,8 +1840,7 @@ function Show-MainMenu {
                 Write-Host ""
                 Read-Host "  Press Enter to go back" | Out-Null
             }
-            '4' {
-                Clear-Host
+            '5' {
                 Write-Banner
                 Write-Host "  DupeLocatr finds duplicates in three stages:" -ForegroundColor White
                 Write-Host "   1. Group by file size (instant - no I/O)" -ForegroundColor White
@@ -929,10 +1850,9 @@ function Show-MainMenu {
                 Write-Host "      > 500 MB   : first + middle + last + 2 random 64 KB samples" -ForegroundColor White
                 Write-Host "   3. Full hash only on files that passed stage 2" -ForegroundColor White
                 Write-Host ""
-                Write-Host "  Excluded folders (.git, node_modules, etc.) are skipped during the" -ForegroundColor White
-                Write-Host "  folder walk itself, not scanned then discarded." -ForegroundColor White
-                Write-Host "  Stages 2 and 3 run in parallel across multiple threads for large" -ForegroundColor White
-                Write-Host "  scans (configurable in Settings)." -ForegroundColor White
+                Write-Host "  Large folder trees open an interactive color-coded folder selector so you" -ForegroundColor White
+                Write-Host "  can skip heavy/system folders. Progress & hashes are saved incrementally" -ForegroundColor White
+                Write-Host "  to hidden .dupelocatr.json / .dupelocatr.cache files for instant resume." -ForegroundColor White
                 Write-Host ""
                 Write-Host "  It never deletes or moves anything without asking first." -ForegroundColor White
                 Write-Host "  Deletions go to the Recycle Bin, not permanent removal." -ForegroundColor White
@@ -941,13 +1861,12 @@ function Show-MainMenu {
                 Show-Help
                 Read-Host "  Press Enter to go back" | Out-Null
             }
-            '5' { $exit = $true }
-            default { Write-Host "  Invalid choice." -ForegroundColor Red; Start-Sleep -Seconds 1 }
+            '6' { $exit = $true }
+            default { $menuNotice = "Invalid choice. Please enter 1-6." }
         }
     }
     Write-Host ""
     Write-Host "  Goodbye!" -ForegroundColor Cyan
-    Start-Sleep -Milliseconds 500
 }
 
 # ======================================================================

@@ -46,7 +46,7 @@ dlr <folder>        Scan a specific folder, e.g. dlr D:\Photos
 dlr help            Show the command list (also: -h, --help, /?)
 ```
 
-The same help is available in the app via menu option **[4] About / help**.
+The same help is available in the app via menu option **[5] About / help**.
 
 ---
 
